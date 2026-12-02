@@ -3,7 +3,16 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>自動除雪機 デモ走行</title>
+<title>自動除雪機 デモ走行(敷地境界つき)</title>
+
+<!-- Leafletの地図ライブラリ -->
+<link
+  rel="stylesheet"
+  href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
 <style>
 :root{--bg:#f4f6f8;--fg:#1d2630;--card:#fff;--line:#cfd6dd;--acc:#e8700a;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#14181d;--fg:#e6ebf0;--card:#1e242b;--line:#3a444f}}
@@ -26,11 +35,69 @@ label{font-size:.82rem;display:flex;gap:6px;align-items:center}
 .bar i{display:block;height:100%;width:0;background:var(--acc)}
 #msg{font-size:.85rem;margin-top:6px;min-height:1.3em}
 .legend{font-size:.78rem;opacity:.8;margin-top:6px}
+.tabs{display:flex;gap:6px;margin:8px 0 10px;border-bottom:1px solid var(--line);padding-bottom:8px}
+.tabs button.on{background:var(--acc);color:#fff;border-color:var(--acc);outline:none}
+[hidden]{display:none!important}
+
+body {
+  font-family: sans-serif;
+  margin: 20px;
+  background: #f5f6f8;
+}
+
+h1 {
+  font-size: 25px;
+}
+
+button {
+  padding: 12px 20px;
+  margin: 5px;
+  cursor: pointer;
+  border: none;
+  border-radius: 6px;
+  background: #2563eb;
+  color: white;
+  font-size: 15px;
+}
+
+button:disabled {
+  background: #999;
+}
+
+#map {
+  width: 100%;
+  height: 500px;
+  margin-top: 20px;
+  border-radius: 8px;
+}
+
+#result {
+  background: white;
+  padding: 15px;
+  border-radius: 8px;
+  line-height: 1.8;
+  white-space: pre-wrap;
+}
+
+#log {
+  background: #222;
+  color: #8df58d;
+  padding: 12px;
+  height: 100px;
+  overflow-y: auto;
+  font-size: 12px;
+}
+
 </style>
 </head>
 <body>
 <main>
 <h1>自動除雪機 デモ走行</h1>
+<div class="tabs" id="maintabs">
+<button data-tab="sim" class="on">除雪デモ</button>
+<button data-tab="loc">位置情報</button>
+</div>
+<div id="tab-sim">
 <p class="sub">本体は縦72cm×横72cm(ブレード幅72cm・高さ52cm)で、雪は最大100L(約30kg)まで運べます。除雪範囲を往復走行し、満杯になると雪置き場へ捨てに行きます。総雪量は「除雪範囲の面積×積雪深」で決まります。除雪範囲を通るときは空荷の移動中でも必ず雪を集めるため、経路は通過する雪の量(積載量の増加)を見込んで選びます。機体が敷地の外へ出そうになったら停止せず、空荷なら後退、雪を積んでいる間は後退せずに向きを変えて、別ルートで除雪を続けます。雪を落とすのは満載で未除雪の場所を通るときだけです。</p>
 
 <div class="card">
@@ -76,16 +143,227 @@ label{font-size:.82rem;display:flex;gap:6px;align-items:center}
 <div>境界手前での後退<b id="s_b">0 回</b></div>
 </div>
 </div>
+</div><!-- /tab-sim -->
+
+<div id="tab-loc" hidden>
+<div class="card" id="loc-slot">
+<!-- ▼▼▼ ここから下に、位置情報を出すHTML(<script>も含めてそのまま)を貼り付けてください ▼▼▼ -->
+
+<script>
+   // 地図を初期化
+   const map = L.map("map").setView([37.9, 139.0], 10);
+
+   // OpenStreetMapを背景地図に使用
+   L.tileLayer(
+     "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+     {
+       maxZoom: 19,
+       attribution: "&copy; OpenStreetMap contributors"
+     }
+   ).addTo(map);
+
+   // マーカーと移動経路
+   let marker = null;
+   let positions = [];
+   let route = L.polyline([], {
+     color: "blue",
+     weight: 4
+   }).addTo(map);
+
+   let port = null;
+   let reader = null;
+   let keepReading = false;
+
+   const result = document.getElementById("result");
+   const log = document.getElementById("log");
+   const connectButton = document.getElementById("connect");
+   const disconnectButton = document.getElementById("disconnect");
+
+   // NMEAの緯度・経度を10進数に変換
+   function nmeaToDecimal(value, direction) {
+     const dotIndex = value.indexOf(".");
+     const minutesStart = dotIndex - 2;
+
+     const degrees = Number(value.slice(0, minutesStart));
+     const minutes = Number(value.slice(minutesStart));
+
+     let decimal = degrees + minutes / 60;
+
+     if (direction === "S" || direction === "W") {
+       decimal = -decimal;
+     }
+
+     return decimal;
+   }
+
+    // GGAデータを解析
+    function parseGga(line) {
+      const fields = line.split(",");
+
+      if (!fields[0].endsWith("GGA")) return null;
+      if (fields.length < 12) return null;
+
+      const fixQuality = Number(fields[6]);
+
+      // 測位できていないデータは使用しない
+      if (fixQuality === 0) return null;
+
+      const latitude = nmeaToDecimal(fields[2], fields[3]);
+      const longitude = nmeaToDecimal(fields[4], fields[5]);
+
+      if (!Number.isFinite(latitude) ||
+          !Number.isFinite(longitude)) {
+        return null;
+      }
+
+      return {
+        utcTime: fields[1],
+        latitude: latitude,
+        longitude: longitude,
+        fixQuality: fixQuality,
+        satellites: Number(fields[7]),
+        hdop: Number(fields[8]),
+        altitude: Number(fields[9])
+      };
+    }
+
+    // 地図と測位情報を更新
+    function updatePosition(gga) {
+      const latLng = [gga.latitude, gga.longitude];
+
+      positions.push(latLng);
+
+      if (marker === null) {
+        marker = L.marker(latLng).addTo(map);
+      } else {
+        marker.setLatLng(latLng);
+      }
+
+      route.setLatLngs(positions);
+
+      map.setView(latLng, 17);
+
+      result.textContent =
+        "UTC時刻: " + gga.utcTime + "\n" +
+        "緯度: " + gga.latitude.toFixed(7) + "\n" +
+        "経度: " + gga.longitude.toFixed(7) + "\n" +
+        "測位品質: " + gga.fixQuality + "\n" +
+        "衛星数: " + gga.satellites + "\n" +
+        "HDOP: " + gga.hdop + "\n" +
+        "高度: " + gga.altitude + " m";
+    }
+
+    // NMEAの1行を処理
+    function processLine(line) {
+      line = line.trim();
+
+      if (!line.startsWith("$")) return;
+
+      log.textContent += line + "\n";
+      log.scrollTop = log.scrollHeight;
+
+      // GGA以外は無視
+      if (!line.includes("GGA")) return;
+
+      const gga = parseGga(line);
+
+      if (gga !== null) {
+        updatePosition(gga);
+      }
+    }
+
+    // USBシリアル接続
+    connectButton.addEventListener("click", async () => {
+      if (!("serial" in navigator)) {
+        alert("このブラウザはWeb Serial APIに対応していません。ChromeまたはEdgeを使用してください。");
+        return;
+      }
+
+      try {
+        port = await navigator.serial.requestPort();
+
+        // PDFのQZ1接続例に合わせた通信速度
+        await port.open({ baudRate: 115200 });
+
+        connectButton.disabled = true;
+        disconnectButton.disabled = false;
+
+        keepReading = true;
+
+        const decoder = new TextDecoder();
+        let buffer = "";
+
+        while (port.readable && keepReading) {
+          reader = port.readable.getReader();
+
+          try {
+            while (keepReading) {
+              const { value, done } = await reader.read();
+
+              if (done) break;
+
+              buffer += decoder.decode(value, { stream: true });
+
+              const lines = buffer.split(/\r?\n/);
+
+              buffer = lines.pop() || "";
+
+              for (const line of lines) {
+                processLine(line);
+              }
+            }
+          } finally {
+            reader.releaseLock();
+            reader = null;
+          }
+        }
+
+      } catch (error) {
+        console.error(error);
+        alert("接続エラー: " + error.message);
+      } finally {
+        keepReading = false;
+        connectButton.disabled = false;
+        disconnectButton.disabled = true;
+
+        if (port) {
+          try {
+            await port.close();
+          } catch (error) {
+            console.error(error);
+          }
+          port = null;
+        }
+      }
+    });
+
+    // 接続を終了
+    disconnectButton.addEventListener("click", async () => {
+      keepReading = false;
+
+      if (reader) {
+        await reader.cancel();
+      }
+    });
+
+</script>
+
+<!-- ▲▲▲ ここまで ▲▲▲ -->
+</div>
+</div>
 </main>
 <script>
 (function(){
 "use strict";
 const W=100,H=66,CS=0.12,PX=6;
 const BW=0.72, BH=0.52, CAP=0.10, V0=0.5;   // 本体72cm×72cm、積載は最大100L
+const CAPH=BH*0.95;  // 1セルに積む雪の高さの上限(ブレード高さ未満に保つので赤い山はできない)
 const KG=300;       // 雪の密度[kg/m³](100L=約30kg)
-const CLR=3.0;
-const SOFT=5;
-const BM=2;
+const CLR=4.5;       // 車体(72cm角)が向きを変えても当たらない余裕[セル]
+const TURNB=5;      // 大きく曲がる地点に求める障害物からの距離[セル]
+const MG=0.05;      // レーンの両脇に確保する余裕[m]
+const SOFT=7;
+const BM=1.4;
 const KS=140;        // 通過する雪1m³あたりの経路コスト係数(積載率が高いほど効く)
 const SPILL=0.012;
 const MAXRE=40;
@@ -107,7 +385,7 @@ function rect(c0,r0,w,h,v){for(let r=r0;r<r0+h;r++)for(let c=c0;c<c0+w;c++)if(in
 function set(c,r,v){const i=idx(c,r);T[i]=v;snow[i]=(v===1)?rnd():0}
 function sample(){T.fill(0);snow.fill(0);
  rect(10,20,66,22,1);rect(10,6,16,14,1);
- rect(82,40,15,22,2);
+ rect(79,38,18,24,2);
  rect(50,26,12,9,3);rect(30,32,3,3,3);
  BP=[{x:.5,y:.5},{x:11.7,y:.5},{x:11.7,y:7.7},{x:6,y:7.7},{x:.5,y:5.9}];closed=true;buildIN();
  B=null;reset()}
@@ -157,45 +435,70 @@ function setHome(){if(!B)inflate();HOME=null;
 const needCell=i=>T[i]===1&&IN[i]===1&&snow[i]>0.004;
 const blk=i=>T[i]===3||T[i]===2||!IN[i]||BAD[i]>=2;
 function needLeft(){for(let i=0;i<T.length;i++)if(needCell(i))return true;return false}
+// 横一列(y)の走行レーン候補。除雪する向き(右・左)ごとに作る。
+// 障害物側は車体が当たらないよう、始点は後ろ側に、終点はブレード先端の手前に余裕を取る
+function segsAt(y){
+ const hw=BW/2,ra=Math.max(0,Math.floor((y-hw-MG)/CS)),rb=Math.min(H-1,Math.floor((y+hw+MG-1e-6)/CS));
+ const segs=[];let s=-1,cnt=0;
+ for(let c=0;c<=W;c++){
+  let ok=false,zc=0;
+  if(c<W){let bad=false;
+   for(let r=ra;r<=rb;r++){const i=idx(c,r);if(blk(i))bad=true;if(needCell(i))zc++}
+   ok=zc>0&&!bad}
+  if(ok){if(s<0){s=c;cnt=0}cnt+=zc}
+  if(!ok&&s>=0){if(c-s>=3)segs.push({s,e:c-1,cnt});s=-1}}
+ const out=[];
+ for(const g of segs)for(const d of [1,-1]){
+  const sx0=(d>0?g.s:g.e)*CS+CS/2,ex0=(d>0?g.e:g.s)*CS+CS/2;
+  let k=0;
+  while(k<8){const c=Math.floor((sx0-d*(k+1)*CS)/CS);if(c<0||c>=W)break;let bad=false;
+   for(let r=ra;r<=rb;r++)if(blk(idx(c,r))){bad=true;break}
+   if(bad)break;k++}
+  const room=k>=8?9:CS/2+k*CS;
+  let a=sx0-d*Math.min(0.4,room-0.44),b=ex0-d*0.46;
+  while((b-a)*d>0&&BO[cellOf({x:a,y})]<CLR)a+=d*CS;
+  while((b-a)*d>0&&BO[cellOf({x:b,y})]<CLR)b-=d*CS;
+  if((b-a)*d<0.05||BO[cellOf({x:a,y})]<CLR||BO[cellOf({x:b,y})]<CLR)continue;
+  out.push({sx:a,ex:b,y,ra,rb,cnt:d>0?g.cnt:0})}
+ return out}
 function planAt(off){
  if(!B)inflate();
  let r0=H,r1=-1;
  for(let r=0;r<H;r++)for(let c=0;c<W;c++)if(needCell(idx(c,r))){r0=Math.min(r0,r);r1=Math.max(r1,r)}
  if(r1<0)return {lanes:[],cover:0};
- const y0=r0*CS,y1=(r1+1)*CS,lanes=[],step=BW-0.06,hw=BW/2;
- let yc=Math.max(hw,y0+hw-off),li=0,cover=0;
- while(true){
-  const y=Math.min(yc,Math.max(y0+hw,y1-hw));
-  const ra=Math.max(0,Math.floor((y-hw)/CS)),rb=Math.min(H-1,Math.floor((y+hw-1e-6)/CS));
-  const segs=[];let s=-1,cnt=0;
-  for(let c=0;c<=W;c++){
-   let ok=false,zc=0;
-   if(c<W){let bad=false;
-    for(let r=ra;r<=rb;r++){const i=idx(c,r);if(blk(i))bad=true;if(needCell(i))zc++}
-    ok=zc>0&&!bad}
-   if(ok){if(s<0){s=c;cnt=0}cnt+=zc}
-   if(!ok&&s>=0){if(c-s>=3)segs.push({sx:s*CS+CS/2,ex:c*CS-CS/2,y,ra,rb,cnt});s=-1}
-  }
-  if(li%2===1)segs.reverse().forEach(g=>{const a=g.sx;g.sx=g.ex;g.ex=a});
-  segs.forEach(g=>{const d=g.ex>=g.sx?1:-1;let k=0;
-   while(k<8){const c=Math.floor((g.sx-d*(k+1)*CS)/CS);if(c<0||c>=W)break;let bad=false;
-    for(let r=g.ra;r<=g.rb;r++){if(blk(idx(c,r))){bad=true;break}}
-    if(bad)break;k++}
-   let a=g.sx-d*Math.min(0.4,Math.max(0,k-4)*CS);
-   let b=g.ex-d*0.4;if((b-a)*d<0)b=a;
-   while((b-a)*d>0&&BO[cellOf({x:a,y:g.y})]<CLR)a+=d*CS;
-   while((b-a)*d>0&&BO[cellOf({x:b,y:g.y})]<CLR)b-=d*CS;
-   if(BO[cellOf({x:a,y:g.y})]<CLR||BO[cellOf({x:b,y:g.y})]<CLR)return;
-   lanes.push({sx:a,ex:b,y:g.y});cover+=g.cnt});
-  li++;if(y>=y1-hw-0.01||y>=Math.max(y0+hw,y1-hw)-1e-6&&yc>=y1-hw)break;
-  yc+=step;
- }
+ const y0=r0*CS,y1=(r1+1)*CS,hw=BW/2,step=BW-0.06,ys=[],seen=new Set();
+ const addY=y=>{const k=Math.round(y/0.04);if(!seen.has(k)){seen.add(k);ys.push(y)}};
+ for(let y=Math.max(hw,y0+hw-off);;y+=step){addY(Math.min(y,Math.max(y0+hw,y1-hw)));if(y>=y1-hw-0.01)break}
+ // 障害物のすぐ上・すぐ下を、当たらない程度の間隔で通るレーンを最初から加える
+ for(let r=0;r<H;r++)for(let c=0;c<W;c++){const i=idx(c,r);if(T[i]!==3||!IN[i])continue;
+  if(r===0||T[i-W]!==3){const y=r*CS-hw-0.08;if(y>=hw&&y>y0-hw-0.5&&y<y1+hw+0.5)addY(y)}
+  if(r===H-1||T[i+W]!==3){const y=(r+1)*CS+hw+0.08;if(y<=H*CS-hw&&y>y0-hw-0.5&&y<y1+hw+0.5)addY(y)}}
+ ys.sort((p,q)=>p-q);
+ const lanes=[];let cover=0;
+ for(const y of ys)for(const g of segsAt(y)){lanes.push(g);cover+=g.cnt}
  return {lanes,cover}}
+// 現在地から近いレーンから順にたどる(同じ区間の逆向きレーンは、残りの雪が少なければ実行時に省く)
+function orderLanes(L){const out=[],rest=L.slice();let cx=R.x,cy=R.y;
+ while(rest.length){let bi=0,bd=1e9;
+  for(let i=0;i<rest.length;i++){const d=Math.hypot(rest[i].sx-cx,rest[i].y-cy);if(d<bd){bd=d;bi=i}}
+  const g=rest.splice(bi,1)[0];out.push(g);cx=g.ex;cy=g.y}
+ return out}
+// 実行直前に、レーン内に残っている雪の範囲だけに始点を詰める。ほぼ残っていなければ省く
+function trimLane(g){const d=g.ex>=g.sx?1:-1;
+ const xa=d>0?g.sx+0.38:g.ex-0.38,xb=d>0?g.ex+0.38:g.sx-0.38;
+ const c0=Math.max(0,Math.floor(xa/CS)),c1=Math.min(W-1,Math.floor(xb/CS));
+ const ra=Math.max(0,Math.floor((g.y-0.36)/CS)),rb=Math.min(H-1,Math.floor((g.y+0.36-1e-6)/CS));
+ let lo=W,hi=-1,n=0;
+ for(let c=c0;c<=c1;c++)for(let r=ra;r<=rb;r++)if(needCell(idx(c,r))){n++;lo=Math.min(lo,c);hi=Math.max(hi,c)}
+ if(n<3)return null;
+ const sx=d>0?Math.max(g.sx,lo*CS+CS/2-0.36):Math.min(g.sx,hi*CS+CS/2+0.36);
+ if((g.ex-sx)*d<0)return null;
+ return {...g,sx}}
 function plan(replan){
- if(!replan)return planAt(0).lanes;
+ if(!replan)return orderLanes(planAt(0).lanes);
  let best=null;
  for(let k=0;k<6;k++){const r=planAt(k*(BW-0.06)/6);if(!best||r.cover>best.cover)best=r}
- return best.cover>=3?best.lanes:[]}
+ return best.cover>=3?orderLanes(best.lanes):[]}
 
 function Heap(){const a=[];return{
  n:()=>a.length,
@@ -215,6 +518,7 @@ function dijkstra(a,b){
  const sc=si%W,sr=(si/W)|0,gc=gi>=0?gi%W:0,gr=gi>=0?(gi/W)|0:0;
  const tolS=Math.max(1,Math.min(CLR,B[si])),tolG=gi>=0?Math.max(1,Math.min(CLR,B[gi])):CLR;
  const okc=(c,r)=>{const j=idx(c,r);if(!IN[j])return false;
+  if(snow[j]>BH&&Math.hypot(c-sc,r-sr)>3)return false;   // 赤い(ブレードより高い)雪の山は通らない
   const b=B[j];if(b>=CLR)return true;
   if(b>=tolS&&Math.hypot(c-sc,r-sr)<=5)return true;
   return gi>=0&&b>=tolG&&Math.hypot(c-gc,r-gr)<=5};
@@ -232,24 +536,76 @@ function dijkstra(a,b){
    if(B[j]<SOFT)cost+=w*(SOFT-B[j])*0.5;
    if(BAD[j])cost+=w*6*BAD[j];
    // 除雪範囲は空荷でも必ず除雪して通るので、集める雪の量に応じてコストを加える(満載に近いほど重い)
-   if(aware&&T[j]===1)cost+=sweep(nc,nr,dc,dr)*KS*(0.05+lf*1.1);
+   if(aware&&T[j]===1)cost+=sweep(nc,nr,dc,dr)*KS*(1.0+lf*1.5);
+   if(T[j]===2)cost+=w*snow[j]*20;
    const nd=d+cost;if(nd<dist[j]){dist[j]=nd;prev[j]=i;hp.push(nd,j)}}}
  return {dist,prev}}
-function route(a,b,mode){
+function los(a,b,thr){
+ const n=Math.max(1,Math.ceil(Math.hypot(b.x-a.x,b.y-a.y)/(CS*0.5)));
+ for(let k=0;k<=n;k++){const c=Math.floor((a.x+(b.x-a.x)*k/n)/CS),r=Math.floor((a.y+(b.y-a.y)*k/n)/CS);
+  if(!inb(c,r))return false;const j=idx(c,r);if(!IN[j]||B[j]<thr)return false}
+ return true}
+function snowOn(a,b){
+ const n=Math.max(1,Math.ceil(Math.hypot(b.x-a.x,b.y-a.y)/(CS*0.5)));let v=0,last=-1;
+ for(let k=0;k<=n;k++){const c=Math.floor((a.x+(b.x-a.x)*k/n)/CS),r=Math.floor((a.y+(b.y-a.y)*k/n)/CS);
+  if(!inb(c,r))continue;const j=idx(c,r);if(j!==last&&(T[j]===1||T[j]===2)&&IN[j])v+=snow[j];last=j}
+ return v}
+function route0(a,b,mode){
  const gi=cellOf(b),res=dijkstra(a,b);
  if(!isFinite(res.dist[gi]))return null;
  const p=[];for(let i=gi;i>=0;i=res.prev[i])p.push(i);p.reverse();
- const out=[];
- for(let k=1;k<p.length;k++){
-  const i=p[k],c=i%W,r=(i/W)|0;
-  if(k<p.length-1){const n=p[k+1],pc=p[k-1];
-   if((c-(pc%W))===((n%W)-c)&&(r-((pc/W)|0))===(((n/W)|0)-r))continue}
-  out.push({x:c*CS+CS/2,y:r*CS+CS/2,mode})}
- out.push({x:b.x,y:b.y,mode});return out}
-function bestDump(){const res=dijkstra(R,null);let best=null,bs=Infinity;
- for(let i=0;i<T.length;i++)if(T[i]===2&&IN[i]&&isFinite(res.dist[i])){
-  const s=res.dist[i]+snow[i]*6;if(s<bs){bs=s;best={x:(i%W)*CS+CS/2,y:((i/W)|0)*CS+CS/2}}}
- return best}
+ const pts=p.map(i=>({x:(i%W)*CS+CS/2,y:((i/W)|0)*CS+CS/2}));
+ pts[0]={x:a.x,y:a.y};pts.push({x:b.x,y:b.y});
+ const ps=[0];pts.forEach((q,k)=>{const j=cellOf(q);ps.push(ps[k]+(((T[j]===1||T[j]===2)&&IN[j])?snow[j]:0))});
+ const th=(q,w)=>Math.min(CLR,B[cellOf(q)],B[cellOf(w)]);
+ // 格子状のジグザグを、障害物に当たらない範囲で直線にまとめる(雪の量が増えすぎる近道はしない)
+ const aw=$('aware').checked,out=[pts[0]];let i=0;
+ while(i<pts.length-1){let j=pts.length-1;
+  for(;j>i+1;j--){
+   if(!los(pts[i],pts[j],th(pts[i],pts[j])))continue;
+   if(aw&&snowOn(pts[i],pts[j])>(ps[j+1]-ps[i])*1.1+0.01)continue;
+   break}
+  out.push(pts[j]);i=j}
+ // 大きく曲がる地点が障害物や境界に近いときは、手前の余裕のある地点で曲がる
+ for(let k=1;k<out.length-1;k++){
+  const u=out[k-1],v=out[k],w=out[k+1];
+  let da=Math.abs(Math.atan2(w.y-v.y,w.x-v.x)-Math.atan2(v.y-u.y,v.x-u.x));if(da>Math.PI)da=2*Math.PI-da;
+  if(da<0.6||B[cellOf(v)]>=TURNB)continue;
+  const L=Math.hypot(v.x-u.x,v.y-u.y);
+  for(let s=CS;s<L;s+=CS){const q={x:v.x+(u.x-v.x)*s/L,y:v.y+(u.y-v.y)*s/L};
+   if(B[cellOf(q)]>=TURNB&&los(q,w,th(q,w))){out[k]=q;break}}}
+ return out.slice(1).map(q=>({x:q.x,y:q.y,mode}))}
+// 最初の曲がりがその場では当たってしまう場合は、向きを変えずに前進し、
+// 障害物から離れた安全な地点で向きを変えてから経路をたどる(後退はしない)
+function route(a,b,mode){
+ const r=route0(a,b,mode);
+ if(!r||!r.length||a!==R)return r;
+ let da=Math.atan2(r[0].y-a.y,r[0].x-a.x)-a.th;
+ while(da>Math.PI)da-=2*Math.PI;while(da<-Math.PI)da+=2*Math.PI;
+ if(Math.abs(da)<=0.6)return r;
+ let safe=true;
+ for(let t=0;Math.abs(t)<=Math.abs(da)&&safe;t+=Math.sign(da)*0.1)if(!footAt(a.x,a.y,a.th+t))safe=false;
+ if(safe&&footAt(a.x,a.y,a.th+da))return r;
+ for(let s=CS;s<=2.0;s+=CS){
+  const q={x:a.x+Math.cos(a.th)*s,y:a.y+Math.sin(a.th)*s};
+  if(!footAt(q.x,q.y,a.th))break;
+  if(B[cellOf(q)]<TURNB)continue;
+  let ok=true;
+  for(let t=0;Math.abs(t)<=Math.abs(da)&&ok;t+=Math.sign(da)*0.1)if(!footAt(q.x,q.y,a.th+t))ok=false;
+  if(!ok)continue;
+  const r2=route0(q,b,mode);
+  if(r2)return [{x:q.x,y:q.y,mode}].concat(r2)}
+ return r}
+// 雪置き場は「奥(現在地から遠い側)から」使う。ただし高く積んだ所は避けるため、
+// まず低い高さ(上限の35%)まで奥から手前へ順に積み、次に70%、最後に上限まで積む
+function bestDump(){const res=dijkstra(R,null),tiers=[0.35,0.7,1];
+ for(let k=0;k<tiers.length;k++){
+  const lim=CAPH*tiers[k],need=k<tiers.length-1?R.load:Math.min(R.load,0.03);
+  let best=null,bs=-1;
+  for(let i=0;i<T.length;i++)if(T[i]===2&&IN[i]&&isFinite(res.dist[i])&&snow[i]<lim&&dumpRoom(i,lim)>=need&&res.dist[i]>bs){
+   bs=res.dist[i];best={x:(i%W)*CS+CS/2,y:((i/W)|0)*CS+CS/2,lim}}
+  if(best){R.dumpLim=lim;return best}}
+ return null}
 
 // ---- 動作 ----
 function decide(){
@@ -259,9 +615,9 @@ function decide(){
    R.cur=null}}
  if(R.needDump){R.needDump=false;const d=bestDump();
   const rt=d?route(R,d,'carry'):null;
-  if(!rt){R.done=true;R.err=true;msg('雪置き場へ敷地内の安全な経路で到達できないため停止しました。');return}
+  if(!rt){R.done=true;R.err=true;msg('雪置き場に空きがないか、敷地内の安全な経路で到達できないため停止しました。');return}
   R.queue=rt.concat([{x:d.x,y:d.y,mode:'dump'}]);R.phase='dumping';return}
- if(R.segs.length){R.cur=R.segs.shift();
+ if(R.segs.length){R.cur=trimLane(R.segs.shift());if(!R.cur)return decide();
   const rt=route(R,{x:R.cur.sx,y:R.cur.y},'move');
   if(!rt){R.cur=null;return decide()}
   R.queue=rt.concat([{x:R.cur.ex,y:R.cur.y,mode:'work',end:true}]);return}
@@ -292,18 +648,31 @@ function spill(dm){
   if(inb(c,r)&&T[idx(c,r)]===1&&IN[idx(c,r)]&&snow[idx(c,r)]>0.004)cells.add(idx(c,r))}
  if(!cells.size)return;
  const vol=Math.min(R.load,SPILL*(R.load/CAP)*dm*cells.size/n);
- const per=vol/cells.size/(CS*CS);
- cells.forEach(i=>snow[i]+=per);R.load-=vol;R.spill+=vol}
+ const per=vol/cells.size/(CS*CS);let tot=0;
+ cells.forEach(i=>{const add=Math.min(per,Math.max(0,CAPH-snow[i]));snow[i]+=add;tot+=add*CS*CS});R.load-=tot;R.spill+=tot}
+// 周囲(半径約0.6m)の雪置き場に、あと積める量。lim=その回に積む高さの上限
+function dumpRoom(i,lim){const rc=Math.round(0.6/CS),c0=i%W,r0=(i/W)|0;let v=0;
+ for(let dr=-rc;dr<=rc;dr++)for(let dc=-rc;dc<=rc;dc++){const c=c0+dc,r=r0+dr;
+  if(inb(c,r)&&T[idx(c,r)]===2&&IN[idx(c,r)])v+=Math.max(0,lim-snow[idx(c,r)])*CS*CS}
+ return v}
+// 空きの大きいセルほど多く積む(すでに高く積んだ所には積まない)。積めた量を返す
 function unload(dt){
- const amt=Math.min(R.load,0.05*dt);const cells=[];
+ const lim=R.dumpLim||CAPH,amt=Math.min(R.load,0.05*dt),cells=[];let room=0;
  const rc=Math.round(0.6/CS);const c0=Math.floor(R.x/CS),r0=Math.floor(R.y/CS);
- for(let dr=-rc;dr<=rc;dr++)for(let dc=-rc;dc<=rc;dc++)if(inb(c0+dc,r0+dr)&&T[idx(c0+dc,r0+dr)]===2&&IN[idx(c0+dc,r0+dr)])cells.push(idx(c0+dc,r0+dr));
- if(!cells.length){R.load=0;return}
- cells.forEach(i=>snow[i]+=amt/cells.length/(CS*CS));R.load-=amt}
+ for(let dr=-rc;dr<=rc;dr++)for(let dc=-rc;dc<=rc;dc++){const c=c0+dc,r=r0+dr;
+  if(inb(c,r)&&T[idx(c,r)]===2&&IN[idx(c,r)]&&snow[idx(c,r)]<lim){cells.push(idx(c,r));room+=lim-snow[idx(c,r)]}}
+ if(!cells.length)return 0;
+ let placed=0;
+ cells.forEach(i=>{const add=Math.min(lim-snow[i],amt/(CS*CS)*(lim-snow[i])/room);snow[i]+=add;placed+=add*CS*CS});
+ R.load-=placed;return placed}
 function inside(x,y){const c=Math.floor(x/CS),r=Math.floor(y/CS);return inb(c,r)&&IN[idx(c,r)]===1}
-function footOK(){const c=Math.cos(R.th),s=Math.sin(R.th);
- for(const [a,b] of [[0,0],[-.36,-.36],[-.36,.36],[.36,-.36],[.36,.36],[.36,0],[-.36,0],[0,-.36],[0,.36]])
-  if(!inside(R.x+a*c-b*s,R.y+a*s+b*c))return false;
+// 車体(72cm角)の内部を細かく調べ、敷地の外・障害物に少しでもかかれば不可とする
+function footOK(){return footAt(R.x,R.y,R.th)}
+function footAt(px,py,th){const c=Math.cos(th),s=Math.sin(th);
+ for(let a=-.36;a<=.361;a+=.09)for(let b=-.36;b<=.361;b+=.09){
+  const x=px+a*c-b*s,y=py+a*s+b*c,ci=Math.floor(x/CS),ri=Math.floor(y/CS);
+  if(!inb(ci,ri))return false;const i=idx(ci,ri);
+  if(!IN[i]||T[i]===3)return false}
  return true}
 // 境界を越えかけた地点とその前方を「危険」として記録し、以後の経路・レーン計画で避ける
 function markBad(x,y,th){
@@ -328,7 +697,10 @@ function adv(dm,dt){
  if(R.back>0){backUp(dm);if(R.back<=0){R.back=0;afterBack()}return}
  if(!R.queue.length){decide();if(!R.queue.length)return}
  const w=R.queue[0];
- if(w.mode==='dump'){unload(dt);if(R.load<=1e-5){R.load=0;R.trips++;R.queue.shift()}return}
+ if(w.mode==='dump'){const before=R.load,pl=unload(dt);
+  if(R.load<=5e-4){R.load=0;R.trips++;R.queue.shift()}
+  else if(pl<0.2*Math.min(before,0.05*dt)){R.queue.shift();R.needDump=true;R.phase='work'}   // この付近は積める量が少ない。別の場所へ
+  return}
  const ox=R.x,oy=R.y,oth=R.th,od=R.dist;
  const dx=w.x-R.x,dy=w.y-R.y,d=Math.hypot(dx,dy);let mv=0;
  let pv=false;
@@ -438,6 +810,15 @@ $('clr').onclick=()=>{T.fill(0);snow.fill(0);BP=[];closed=false;IN.fill(0);B=nul
 $('spd').oninput=()=>{$('spdv').textContent=$('spd').value+'x'};
 $('depth').oninput=()=>{$('depv').textContent=$('depth').value+' cm';if(R.started)return msgLock();for(let i=0;i<T.length;i++)if(T[i]===1)snow[i]=rnd();B=null;reset()};
 sample();requestAnimationFrame(tick);
+})();
+</script>
+<script>
+// タブの切り替え(位置情報タブのコードとは独立。貼り付けるコードに触れる必要はありません)
+(function(){
+ const btns=document.querySelectorAll('#maintabs button[data-tab]');
+ btns.forEach(b=>b.addEventListener('click',()=>{
+  btns.forEach(x=>x.classList.toggle('on',x===b));
+  ['sim','loc'].forEach(n=>{document.getElementById('tab-'+n).hidden=(n!==b.dataset.tab)})}));
 })();
 </script>
 </body>
