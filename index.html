@@ -85,6 +85,25 @@ button:disabled {
 </style>
 </head>
 <body>
+
+<h1>SLAS GPS Tracker</h1>
+
+<p>SLAS受信機の位置情報を地図に表示します</p>
+
+<button id="connect">受信機に接続</button>
+<button id="disconnect" disabled>切断</button>
+
+<h3>測位情報</h3>
+<div id="result">
+  まだ位置情報がありません
+</div>
+
+<h3>NMEAデータ</h3>
+<pre id="log"></pre>
+
+<h3>現在位置・移動経路</h3>
+<div id="map"></div>
+
 <main>
 <h1>自動除雪機 デモ走行</h1>
 <div class="tabs" id="maintabs">
